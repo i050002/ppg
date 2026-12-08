@@ -214,7 +214,7 @@ input,select,.button {font-size:16px;}
       </small>
      </div>
      <p class="tip" id="bpmDesc">
-      Peak detection + 2-second moving average. First estimate after approximately 3–4 seconds of clean signal.
+      FFT + 10-second moving average. First estimate after approximately 9 seconds of clean signal.
      </p>
      <div class="metrics">
       <div class="metric">
@@ -343,47 +343,44 @@ function resample(recs,kind,fs=30){if(recs.length<2)return[];const t0=recs[0].t,
 // Cascaded second-order Butterworth high-pass and low-pass (0.7–3.5 Hz).
 function biquad(x,fs,fc,high){const w=2*Math.PI*fc/fs,c=Math.cos(w),alpha=Math.sin(w)/Math.sqrt(2),a0=1+alpha;const b0=(high?(1+c):(1-c))/2/a0,b1=(high?-(1+c):(1-c))/a0,b2=b0,a1=-2*c/a0,a2=(1-alpha)/a0;let x1=x[0],x2=x[0],y1=high?0:x[0],y2=y1;return x.map(v=>{const y=b0*v+b1*x1+b2*x2-a1*y1-a2*y2;x2=x1;x1=v;y2=y1;y1=y;return y})}
 function filterSignal(series,fs=30){if(series.length<15)return[];const x=series.map((v,i)=>{const a=series.slice(Math.max(0,i-1),i+2).sort((a,b)=>a-b);return a[Math.floor(a.length/2)]});return biquad(biquad(x,fs,.7,true),fs,3.5,false)}
-// Detect actual PPG peaks (not peaks of an autocorrelation function).
-// A short look-ahead confirms the falling side of each peak.
-function detectPulsePeaks(y,fs=30){
-  const sd=std(y);
-  if(y.length<fs*2||sd<.035)return null;
-  const center=mean(y), radius=Math.round(fs*.17);
-  const minDistance=Math.ceil(fs*60/180);
-  const peaks=[];
-  for(let i=radius;i<y.length-radius;i++){
-    if(!(y[i]>y[i-1]&&y[i]>=y[i+1]&&y[i]>center))continue;
-    const left=Math.min(...y.slice(i-radius,i));
-    const right=Math.min(...y.slice(i+1,i+radius+1));
-    const prominence=y[i]-Math.max(left,right);
-    if(prominence<.45*sd)continue;
-    const d=y[i-1]-2*y[i]+y[i+1];
-    const offset=d?Math.max(-.5,Math.min(.5,.5*(y[i-1]-y[i+1])/d)):0;
-    const p={i:i+offset,prominence};
-    if(peaks.length&&p.i-peaks.at(-1).i<minDistance){
-      if(p.prominence>peaks.at(-1).prominence)peaks[peaks.length-1]=p;
-    }else peaks.push(p);
-  }
-  if(peaks.length<2)return null;
-  const a=peaks.at(-2),b=peaks.at(-1);
-  const ibi=(b.i-a.i)/fs,bpm=60/ibi;
-  if(bpm<45||bpm>180||(y.length-1-b.i)/fs>1.5)return null;
-  // Heuristic quality based on prominence and similarity of the last two peaks.
-  const strength=Math.min(1,Math.min(a.prominence,b.prominence)/sd);
-  const balance=Math.min(a.prominence,b.prominence)/Math.max(a.prominence,b.prominence);
-  const quality=Math.round(100*(.7*strength+.3*balance));
-  return {bpm,ibi,quality,sd,peakIndex:b.i};
+// Radix-2 FFT, Hann window, zero padding and spectral peak interpolation.
+const FFT_WINDOW=10, FFT_MIN_SECONDS=8, MA_SECONDS=10;
+function fftPower(x,n){
+  const re=new Float64Array(n),im=new Float64Array(n);re.set(x);
+  for(let i=1,j=0;i<n;i++){let bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;if(i<j){[re[i],re[j]]=[re[j],re[i]];}}
+  for(let len=2;len<=n;len*=2){for(let i=0;i<n;i+=len){for(let j=0;j<len/2;j++){
+    const a=-2*Math.PI*j/len,c=Math.cos(a),d=Math.sin(a),u=i+j,v=u+len/2;
+    const r=re[v]*c-im[v]*d,q=re[v]*d+im[v]*c;
+    re[v]=re[u]-r;im[v]=im[u]-q;re[u]+=r;im[u]+=q;
+  }}}
+  return Array.from({length:n/2+1},(_,i)=>re[i]**2+im[i]**2);
+}
+function estimateFFT(y,fs=30){
+  if(y.length<fs*FFT_MIN_SECONDS||std(y)<.035)return null;
+  const m=mean(y),n=2048;
+  const x=y.map((v,i)=>(v-m)*(.5-.5*Math.cos(2*Math.PI*i/(y.length-1))));
+  const power=fftPower(x,n),df=fs/n;
+  const lo=Math.ceil(.75/df),hi=Math.floor(3/df);
+  let k=lo;for(let i=lo+1;i<=hi;i++)if(power[i]>power[k])k=i;
+  const a=Math.log(Math.max(power[k-1],1e-30)),b=Math.log(Math.max(power[k],1e-30)),c=Math.log(Math.max(power[k+1],1e-30));
+  const d=a-2*b+c,offset=d<0?Math.max(-.5,Math.min(.5,.5*(a-c)/d)):0;
+  const freq=Math.max(.75,Math.min(3,(k+offset)*df));
+  // Quality: fraction of spectral power near dominant peak (heuristic).
+  let total=0,near=0;const radius=2*fs/y.length;
+  for(let i=Math.ceil(.5/df);i<=Math.floor(5/df);i++){total+=power[i];if(Math.abs(i*df-freq)<=radius)near+=power[i];}
+  const quality=Math.round(100*near/(total||1));
+  return {bpm:60*freq,quality,frequency:freq};
 }
 function analyze(){
-  const recent=records.filter(r=>r.t>=records.at(-1).t-4);
-  if(recent.length<36||recent.at(-1).t-recent[0].t<3)return null;
+  const recent=records.filter(r=>r.t>=records.at(-1).t-(FFT_WINDOW+.5));
+  if(recent.length<96)return null;
   const dt=recent.at(-1).t-recent[0].t;
-  if((recent.length-1)/dt<12||recent.some((r,i)=>i&&r.t-recent[i-1].t>.3))return null;
+  if(dt<FFT_MIN_SECONDS+.5||(recent.length-1)/dt<12||recent.some((r,i)=>i&&r.t-recent[i-1].t>.3))return null;
   const candidates=['r','g'].map(kind=>{
     const raw=resample(recent,kind);
     if(mean(raw)<10||mean(raw)>252)return null;
-    const flt=filterSignal(raw).slice(15);
-    const est=detectPulsePeaks(flt);
+    const flt=filterSignal(raw).slice(15).slice(-30*FFT_WINDOW);
+    const est=estimateFFT(flt);
     return est?{...est,kind,signal:flt}:null;
   }).filter(Boolean).sort((a,b)=>b.quality-a.quality);
   return candidates[0]||null;
@@ -398,7 +395,7 @@ const valid=liveEstimate&&q>=55&&liveEstimate.bpm>=45&&liveEstimate.bpm<=180;
 if(valid){
  estimates.push({t,bpm:liveEstimate.bpm,quality:q,channel:liveEstimate.kind});
  const smoothed=movingAverageAt(t,estimates);lastValid={t,bpm:smoothed.bpm,kind:liveEstimate.kind};
- el.bpm.textContent=Math.round(lastValid.bpm);el.bpm.style.opacity='1';el.desc.textContent='Live · Peak detection + 2 s moving average';
+ el.bpm.textContent=Math.round(lastValid.bpm);el.bpm.style.opacity='1';el.desc.textContent='Live · FFT + 10 s moving average';
  el.quality.textContent=q>=75?'Good':'Fair';el.qualityBar.style.width=q+'%';setStatus('');
 }else{
  invalidTimes.push(t);el.quality.textContent='Poor';el.qualityBar.style.width='0%';
@@ -416,9 +413,9 @@ async function stop(){if(!stream||el.stop.disabled)return;el.stop.disabled=true;
 const key='finger_ppg_moving_average_v2';let session=null,estimates=[],history=[];
 function lockFields(v){for(const id of ['name','age','condition'])$(id).disabled=v}
 function prepareSession(){const name=$('name').value.trim(),age=Number($('age').value);if(!name||!Number.isInteger(age)||age<1||age>120){setStatus('Enter a participant name or ID and a valid age (1–120).');return false}const condition=$('condition').value.trim();if(!condition){setStatus('Enter a measurement condition.');return false}session={id:globalThis.crypto?.randomUUID?.()||Date.now().toString(),name,age,condition,date:new Date().toISOString()};estimates=[];return true}
-function movingAverageAt(t,values){const valid=values.filter(e=>e.t>t-2&&e.t<=t);const enough=valid.length>=1&&t-valid.at(-1).t<=1;return {start:Math.max(0,t-2),end:t,bpm:enough?mean(valid.map(e=>e.bpm)):null,quality:enough?mean(valid.map(e=>e.quality)):null,count:valid.length};}
+function movingAverageAt(t,values){const valid=values.filter(e=>e.t>t-MA_SECONDS&&e.t<=t);const enough=valid.length>=1&&t-valid.at(-1).t<=1;return {start:Math.max(0,t-MA_SECONDS),end:t,bpm:enough?mean(valid.map(e=>e.bpm)):null,quality:enough?mean(valid.map(e=>e.quality)):null,count:valid.length};}
 function summarize5(duration,values,invalid=[]){const result=[];for(let t=1;t<=duration;t++){const w=movingAverageAt(t,values);const bad=invalid.filter(v=>v<=t).at(-1);const good=values.filter(v=>v.t<=t).at(-1);if(bad!=null&&(!good||bad>good.t)){w.bpm=null;w.quality=null;w.count=0}result.push(w)};return result;}
-function currentSession(){const duration=records.at(-1)?.t||0;return {...session,duration,count:records.length,bpm:estimates.length?mean(estimates.map(x=>x.bpm)):null,quality:estimates.length?mean(estimates.map(x=>x.quality)):null,validCount:estimates.length,windows:summarize5(duration,estimates,invalidTimes)}}
+function currentSession(){const duration=records.at(-1)?.t||0;return {...session,duration,count:records.length,bpm:estimates.length?mean(estimates.map(x=>x.bpm)):null,quality:estimates.length?mean(estimates.map(x=>x.quality)):null,validCount:estimates.length,algorithm:'FFT',movingAverageSeconds:MA_SECONDS,windows:summarize5(duration,estimates,invalidTimes)}}
 function compact(x){if(Array.isArray(x.windows))return x;const {records:raw,estimates:old,...rest}=x;return {...rest,validCount:old?.length||0,windows:summarize5(x.duration,old||[])}}
 async function saveSession(){if(!session||!records.length||!user)return;const item=currentSession();$('saveStatus').textContent='Saving to database…';const {error}=await db.from('ppg_measurements').upsert({id:item.id,user_id:user.id,measurement:item});if(error){$('saveStatus').textContent='Database save failed: '+error.message;rawExport([item],'unsaved_'+item.id+'.csv');return}await loadHistory();$('saveStatus').textContent='Measurement saved to database.'}
 function csvCell(v){if(v==null)return '';let str=String(v);if(typeof v==='string'&&/^[=+@\-\t\r]/.test(str))str="'"+str;return '"'+str.replaceAll('"','""')+'"'}
