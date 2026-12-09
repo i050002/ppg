@@ -415,7 +415,7 @@ const key='finger_ppg_moving_average_v2';let session=null,estimates=[],history=[
 function lockFields(v){for(const id of ['name','age','condition'])$(id).disabled=v}
 function prepareSession(){const name=$('name').value.trim(),age=Number($('age').value);if(!name||!Number.isInteger(age)||age<1||age>120){setStatus('Enter a participant name or ID and a valid age (1–120).');return false}const condition=$('condition').value.trim();if(!condition){setStatus('Enter a measurement condition.');return false}session={id:globalThis.crypto?.randomUUID?.()||Date.now().toString(),name,age,condition,date:new Date().toISOString()};estimates=[];return true}
 function movingAverageAt(t,values){const valid=values.filter(e=>e.t>t-MA_SECONDS&&e.t<=t);const enough=valid.length>=1&&t-valid.at(-1).t<=1;return {start:Math.max(0,t-MA_SECONDS),end:t,bpm:enough?mean(valid.map(e=>e.bpm)):null,quality:enough?mean(valid.map(e=>e.quality)):null,count:valid.length};}
-function summarize5(duration,values,invalid=[]){const result=[];for(let t=5;t<=duration;t+=5){const w=movingAverageAt(t,values);const bad=invalid.filter(v=>v<=t).at(-1);const good=values.filter(v=>v.t<=t).at(-1);if(bad!=null&&(!good||bad>good.t)){w.bpm=null;w.quality=null;w.count=0}result.push(w)};return result;}
+function summarize5(duration,values,invalid=[]){const result=[];for(let t=1;t<=duration;t++){const w=movingAverageAt(t,values);const bad=invalid.filter(v=>v<=t).at(-1);const good=values.filter(v=>v.t<=t).at(-1);if(bad!=null&&(!good||bad>good.t)){w.bpm=null;w.quality=null;w.count=0}result.push(w)};return result;}
 function currentSession(){
  const duration=records.at(-1)?.t||0;
  const windows=summarize5(duration,estimates,invalidTimes);
