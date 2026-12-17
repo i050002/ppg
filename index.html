@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en"> 
  <head>
@@ -216,7 +215,7 @@ input,select,.button {font-size:16px;}
      </div>
      <p class="tip" id="bpmDesc">
      </p>
-     <p class="tip">Missing BPM values between valid readings are interpolated after Stop &amp; save (up to 2 consecutive seconds). Initial, final and longer gaps remain blank.</p>
+     <p class="tip">BPM is averaged over non-overlapping 5-second blocks. Gaps of up to 2 seconds are interpolated when both endpoints are available; a pending block may take up to 2 extra seconds to finalize.</p>
      <div class="metrics">
       <div class="metric">
        <div class="k">
@@ -280,8 +279,7 @@ input,select,.button {font-size:16px;}
 
 
      </div>
-     <p class="tip">
-           </p>
+     <p class="tip">CSV exports one average BPM per completed 5-second block after gap filling. Missing values are excluded from the mean; a block with no valid BPM is blank.</p>
      <p class="tip" id="saveStatus" role="status">
      </p>
      <div class="history">
@@ -301,7 +299,7 @@ input,select,.button {font-size:16px;}
           Condition
          </th>
          <th>
-          Mean BPM (after gap filling)
+          Mean BPM 
          </th>
          <th>
           Duration
@@ -330,7 +328,7 @@ input,select,.button {font-size:16px;}
 'use strict';
 const $ = id=>document.getElementById(id);
 const el={video:$('video'),empty:$('empty'),overlay:$('camOverlay'),start:$('start'),stop:$('stop'),torch:$('torch'),status:$('status'),bpm:$('bpm'),desc:$('bpmDesc'),elapsed:$('elapsed'),samples:$('samples'),quality:$('quality'),qualityBar:$('qualityBar'),flash:$('flashState'),plot:$('plot')};
-let lastValid=null, invalidTimes=[], outputWindows=[], nextOutputSecond=1; let lastVideoTime=-1;let stream=null,track=null,torchOn=false,hasTorch=false,startedAt=0,lastSampleAt=0,lastAnalyzeAt=0,lastDrawAt=0,raf=0,records=[],liveEstimate=null;
+let lastValid=null, invalidTimes=[], outputWindows=[], nextOutputSecond=1, lastDisplayBlockEnd=0; let lastVideoTime=-1;let stream=null,track=null,torchOn=false,hasTorch=false,startedAt=0,lastSampleAt=0,lastAnalyzeAt=0,lastDrawAt=0,raf=0,records=[],liveEstimate=null;
 const capture=document.createElement('canvas');capture.width=64;capture.height=64;const cctx=capture.getContext('2d',{willReadFrequently:true});
 const g=el.plot.getContext('2d');
 function setStatus(msg){el.status.textContent=msg}
@@ -345,6 +343,7 @@ function filterSignal(series,fs=30){if(series.length<15)return[];const x=series.
 // Radix-2 FFT, Hann window, zero padding and spectral peak interpolation.
 const FFT_WINDOW=10, FFT_MIN_SECONDS=5, MA_SECONDS=5;
 const MAX_INTERPOLATION_GAP_SECONDS=2; // Only fill short, bounded missing runs.
+const CSV_INTERVAL_SECONDS=5; // Non-overlapping means of the final one-second BPM series.
 function fftPower(x,n){
   const re=new Float64Array(n),im=new Float64Array(n);re.set(x);
   for(let i=1,j=0;i<n;i++){let bit=n>>1;for(;j&bit;bit>>=1)j^=bit;j^=bit;if(i<j){[re[i],re[j]]=[re[j],re[i]];}}
@@ -409,15 +408,16 @@ publishThrough(t);
  if(now-lastDrawAt>85){lastDrawAt=now;drawPlot()}if(t>=12000){void stop();return;}
 }catch(e){setStatus('Unable to read camera frame: '+e.message)}}
 async function enableTorch(on){if(!track)return false;try{await track.applyConstraints({advanced:[{torch:on}]});torchOn=on;el.torch.textContent='🔦 Flashlight: '+(on?'ON':'OFF');el.flash.textContent=on?'ON':'OFF';return true}catch(e){torchOn=false;el.flash.textContent='Unsupported';el.torch.textContent='🔦 Unsupported';el.torch.disabled=true;return false}}
-async function start(){if(stream)return;if(!user||!prepareSession())return;if(!navigator.mediaDevices?.getUserMedia){setStatus('Camera access requires HTTPS or localhost. Open the HTTPS site rather than a local file.');return}lockFields(true);el.start.disabled=true;setStatus('Requesting rear camera permission…');try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:30}}});track=stream.getVideoTracks()[0];el.video.srcObject=stream;await el.video.play();el.empty.hidden=true;el.overlay.hidden=false;const caps=track.getCapabilities?.()||{};hasTorch=!!caps.torch;el.torch.disabled=!hasTorch;el.flash.textContent=hasTorch?'Available':'Unsupported';el.torch.textContent=hasTorch?'🔦 Flashlight: OFF':'🔦 Unsupported';if(hasTorch)await enableTorch(true);records=[];lastVideoTime=-1;liveEstimate=null;lastValid=null;invalidTimes=[];outputWindows=[];nextOutputSecond=1;el.elapsed.textContent='0.0 s';el.samples.textContent='0';el.quality.textContent='—';el.qualityBar.style.width='0%';el.bpm.style.opacity='1';el.bpm.textContent='--';startedAt=performance.now();lastSampleAt=0;lastAnalyzeAt=0;lastDrawAt=0;el.stop.disabled=false;setStatus(hasTorch&&torchOn?'Camera and flashlight are active. Cover both with your fingertip.':'Camera active. Browser flashlight control is unavailable; measurement may fail without illumination.');scheduleFrame()}catch(e){setStatus('Unable to open camera: '+e.message+'. Check camera permissions, close other camera apps, and use HTTPS.');stream?.getTracks().forEach(t=>t.stop());stream=null;track=null;el.start.disabled=false;lockFields(false)}}
-async function stop(){if(!stream||el.stop.disabled)return;el.stop.disabled=true;cancelFrame();if(track&&torchOn){try{await enableTorch(false)}catch(e){}}stream?.getTracks().forEach(t=>t.stop());stream=null;track=null;el.video.srcObject=null;el.empty.hidden=false;el.overlay.hidden=true;el.stop.disabled=true;el.torch.disabled=true;el.flash.textContent='OFF';setStatus('Measurement complete.');drawPlot();try{await saveSession()}catch(e){$('saveStatus').textContent='Save failed: '+e.message;}finally{el.start.disabled=false;lockFields(false)}}
+async function start(){if(stream)return;if(!user||!prepareSession())return;if(!navigator.mediaDevices?.getUserMedia){setStatus('Camera access requires HTTPS or localhost. Open the HTTPS site rather than a local file.');return}lockFields(true);el.start.disabled=true;setStatus('Requesting rear camera permission…');try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480},frameRate:{ideal:30}}});track=stream.getVideoTracks()[0];el.video.srcObject=stream;await el.video.play();el.empty.hidden=true;el.overlay.hidden=false;const caps=track.getCapabilities?.()||{};hasTorch=!!caps.torch;el.torch.disabled=!hasTorch;el.flash.textContent=hasTorch?'Available':'Unsupported';el.torch.textContent=hasTorch?'🔦 Flashlight: OFF':'🔦 Unsupported';if(hasTorch)await enableTorch(true);records=[];lastVideoTime=-1;liveEstimate=null;lastValid=null;invalidTimes=[];outputWindows=[];nextOutputSecond=1;lastDisplayBlockEnd=0;el.desc.textContent='Waiting for the first 5-second average…';el.elapsed.textContent='0.0 s';el.samples.textContent='0';el.quality.textContent='—';el.qualityBar.style.width='0%';el.bpm.style.opacity='1';el.bpm.textContent='--';startedAt=performance.now();lastSampleAt=0;lastAnalyzeAt=0;lastDrawAt=0;el.stop.disabled=false;setStatus(hasTorch&&torchOn?'Camera and flashlight are active. Cover both with your fingertip.':'Camera active. Browser flashlight control is unavailable; measurement may fail without illumination.');scheduleFrame()}catch(e){setStatus('Unable to open camera: '+e.message+'. Check camera permissions, close other camera apps, and use HTTPS.');stream?.getTracks().forEach(t=>t.stop());stream=null;track=null;el.start.disabled=false;lockFields(false)}}
+async function stop(){if(!stream||el.stop.disabled)return;el.stop.disabled=true;cancelFrame();publishBlockDisplay(true);if(track&&torchOn){try{await enableTorch(false)}catch(e){}}stream?.getTracks().forEach(t=>t.stop());stream=null;track=null;el.video.srcObject=null;el.empty.hidden=false;el.overlay.hidden=true;el.stop.disabled=true;el.torch.disabled=true;el.flash.textContent='OFF';setStatus('Measurement complete.');drawPlot();try{await saveSession()}catch(e){$('saveStatus').textContent='Save failed: '+e.message;}finally{el.start.disabled=false;lockFields(false)}}
 const key='finger_ppg_moving_average_v2';let session=null,estimates=[],history=[];
 function lockFields(v){for(const id of ['name','age','condition'])$(id).disabled=v}
 function prepareSession(){const name=$('name').value.trim(),age=Number($('age').value);if(!name||!Number.isInteger(age)||age<1||age>120){setStatus('Enter a participant name or ID and a valid age (1–120).');return false}const condition=$('condition').value.trim();if(!condition){setStatus('Enter a measurement condition.');return false}session={id:globalThis.crypto?.randomUUID?.()||Date.now().toString(),name,age,condition,date:new Date().toISOString()};estimates=[];return true}
 function movingAverageAt(t,values){const valid=values.filter(e=>e.t>t-MA_SECONDS&&e.t<=t);const enough=valid.length>=1&&t-valid.at(-1).t<=1;return {start:Math.max(0,t-MA_SECONDS),end:t,bpm:enough?mean(valid.map(e=>e.bpm)):null,quality:enough?mean(valid.map(e=>e.quality)):null,count:valid.length};}
 function summarizeLegacy(duration,values,invalid=[]){const result=[];for(let t=1;t<=duration;t++){const w=movingAverageAt(t,values);const bad=invalid.filter(v=>v<=t).at(-1);const good=values.filter(v=>v.t<=t).at(-1);if(bad!=null&&(!good||bad>good.t)){w.bpm=null;w.quality=null;w.count=0}result.push(w)};return result;}
-// One canonical output per completed second; display and storage share this value.
+// Retain canonical one-second estimates for interpolation and block means.
 function publishThrough(elapsed){
+ const previous=nextOutputSecond;
  while(nextOutputSecond<=Math.min(12000,Math.floor(elapsed))){
   const t=nextOutputSecond++;
   const w=movingAverageAt(t,estimates);
@@ -426,10 +426,8 @@ function publishThrough(elapsed){
   if(bad!=null&&(!good||bad>good.t)){w.bpm=null;w.quality=null;w.count=0;}
   if(Number.isFinite(w.bpm))w.bpm=Number(w.bpm.toFixed(2));
   outputWindows.push(w);
-  el.bpm.textContent=w.bpm==null?'--':w.bpm.toFixed(2);
-  el.bpm.style.opacity='1';
-  el.desc.textContent='';
  }
+ if(nextOutputSecond!==previous)publishBlockDisplay();
 }
 // Offline linear interpolation of BPM, not the underlying optical signal.
 // Only interpolate gaps with genuine valid endpoints on both sides.
@@ -462,7 +460,7 @@ function currentSession(){
  const windows=interpolateWindows(outputWindows);
  const validWindows=windows.filter(w=>Number.isFinite(w.bpm));
  const measuredQuality=windows.filter(w=>!w.interpolated&&Number.isFinite(w.bpm)&&Number.isFinite(w.quality));
- // Match the final two-decimal BPM values exported to CSV.
+ // Session mean uses the final one-second BPM series (before CSV aggregation).
  const csvBPM=validWindows.map(w=>Number(w.bpm.toFixed(2)));
  return {...session,duration,count:records.length,bpm:csvBPM.length?mean(csvBPM):null,
   quality:measuredQuality.length?mean(measuredQuality.map(w=>w.quality)):null,
@@ -477,7 +475,60 @@ function csvCell(v){if(v==null)return '';let str=String(v);if(typeof v==='string
 function exportCSV(rows,filename){const blob=new Blob([rows.map(r=>r.map(csvCell).join(',')).join('\r\n')+'\r\n'],{type:'text/csv;charset=utf-8'});const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000)}
 const metaHeader=['session_id','date_utc','participant','age','condition','duration_s','mean_bpm'];
 function meta(x){return [x.id,x.date,x.name,x.age,x.condition,x.duration.toFixed(3),x.bpm?.toFixed(2)]}
-function rawExport(items,filename){const rows=[['session_id','date_utc','participant','age','condition','time_s','bpm']];for(const item of items){const x=compact(item);for(const w of x.windows)rows.push([x.id,x.date,x.name,x.age,x.condition,w.end.toFixed(2),w.bpm?.toFixed(2)])}exportCSV(rows,filename)}
+// Aggregate after interpolation: (0,5], (5,10], ... with no overlap.
+function aggregateCsvWindows(windows,interval=CSV_INTERVAL_SECONDS){
+ const buckets=new Map();
+ let lastSecond=0;
+ for(const w of windows){
+  if(!Number.isFinite(w.end)||w.end<=0)continue;
+  lastSecond=Math.max(lastSecond,w.end);
+  const end=Math.ceil(w.end/interval)*interval;
+  if(!Number.isFinite(w.bpm))continue;
+  const b=buckets.get(end)||{sum:0,count:0};
+  b.sum+=w.bpm;b.count++;
+  buckets.set(end,b);
+ }
+ const result=[];
+ for(let end=interval;end<=lastSecond;end+=interval){
+  const b=buckets.get(end);
+  result.push({end,bpm:b?.count?Number((b.sum/b.count).toFixed(2)):null});
+ }
+ return result;
+}
+// A block is final once no future valid estimate could fill its trailing gap.
+function isCsvBlockReady(windows,end,maxGap=MAX_INTERPOLATION_GAP_SECONDS){
+ const latest=windows.at(-1);
+ if(!latest||latest.end<end)return false;
+ if(latest.end>=end+maxGap)return true;
+ let i=windows.length-1;
+ while(i>=0&&!Number.isFinite(windows[i].bpm)){
+  if(windows.length-i>maxGap)return true;
+  i--;
+ }
+ // No left anchor, or the latest valid value reaches the block end.
+ return i<0||windows[i].end>=end;
+}
+function publishBlockDisplay(flush=false){
+ const latest=outputWindows.at(-1)?.end||0;
+ let target=lastDisplayBlockEnd;
+ for(let end=target+CSV_INTERVAL_SECONDS;end<=latest;end+=CSV_INTERVAL_SECONDS){
+  if(!flush&&!isCsvBlockReady(outputWindows,end))break;
+  target=end;
+ }
+ if(target===lastDisplayBlockEnd){
+  if(flush&&!target)el.desc.textContent='No completed 5-second block.';
+  return;
+ }
+ // Use exactly the same interpolation and aggregation as the saved CSV.
+ const rows=aggregateCsvWindows(interpolateWindows(outputWindows));
+ const w=rows.find(row=>row.end===target);
+ if(!w)return;
+ lastDisplayBlockEnd=target;
+ el.bpm.textContent=Number.isFinite(w.bpm)?w.bpm.toFixed(2):'--';
+ el.bpm.style.opacity='1';
+ el.desc.textContent='5-second average · '+(target-CSV_INTERVAL_SECONDS)+'–'+target+' s';
+}
+function rawExport(items,filename){const rows=[['session_id','date_utc','participant','age','condition','time_s','bpm']];for(const item of items){const x=compact(item);for(const w of aggregateCsvWindows(x.windows))rows.push([x.id,x.date,x.name,x.age,x.condition,w.end.toFixed(2),w.bpm?.toFixed(2)])}exportCSV(rows,filename)}
 function renderHistory(){const body=$('historyBody');body.replaceChildren();for(const x of history){const tr=document.createElement('tr');for(const value of [new Date(x.date).toLocaleString(),x.name,x.age,x.condition,x.bpm==null?'—':x.bpm.toFixed(2),x.duration.toFixed(1)+' s']){const td=document.createElement('td');td.textContent=value;tr.append(td)}const td=document.createElement('td'),b=document.createElement('button');b.className='button';b.textContent='CSV';b.onclick=()=>rawExport([x],'ppg_'+x.id+'.csv');td.append(b);tr.append(td);body.append(tr)}if(!history.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=7;td.textContent='No saved measurements yet.';tr.append(td);body.append(tr)}if($('clearHistory')) $('clearHistory').disabled = !history.length}
 let db=null,user=null;
 async function loadHistory(){if(!user)return;const owner=user.id;const {data,error}=await db.from('ppg_measurements').select('measurement').eq('user_id',owner).order('created_at',{ascending:false});if(user?.id!==owner)return;if(error){$('saveStatus').textContent=error.message;return}history=data.map(r=>r.measurement);renderHistory()}
